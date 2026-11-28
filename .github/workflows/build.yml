@@ -1,0 +1,107 @@
+name: Build Pake App (校园投稿树洞平台)
+
+on:
+  workflow_dispatch:
+    inputs:
+      platform:
+        description: "打包平台"
+        required: true
+        default: "windows-latest"
+        type: choice
+        options:
+          - windows-latest
+          - macos-latest
+          - ubuntu-24.04
+
+env:
+  APP_URL: https://campus-hub.oxia.de5.net
+  APP_NAME: CampusHub
+  APP_TITLE: 校园投稿树洞平台
+
+jobs:
+  build:
+    name: ${{ inputs.platform }}
+    runs-on: ${{ inputs.platform }}
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Install Rust (stable)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: "22"
+
+      - name: Install pake-cli
+        run: npm install -g pake-cli
+
+      # Rust 编译缓存，二次构建可节省 3~5 分钟
+      - name: Rust cache
+        uses: actions/cache@v4.2.0
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+          key: ${{ runner.os }}-cargo-pake-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-cargo-pake-
+
+      - name: Build App (Linux / macOS)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          pake "$APP_URL" "$APP_NAME" \
+            --name "$APP_TITLE" \
+            --title "$APP_TITLE" \
+            --ignore-certificate-errors
+
+      - name: Build App (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          pake "$env:APP_URL" "$env:APP_NAME" `
+            --name "$env:APP_TITLE" `
+            --title "$env:APP_TITLE" `
+            --ignore-certificate-errors
+
+      # ---- 上传构建产物 ----
+      - name: Upload DMG (macOS)
+        if: runner.os == 'macOS'
+        uses: actions/upload-artifact@v6
+        with:
+          name: CampusHub-macOS
+          path: CampusHub.dmg
+          retention-days: 3
+
+      - name: Upload DEB (Linux)
+        if: runner.os == 'Linux'
+        uses: actions/upload-artifact@v6
+        with:
+          name: CampusHub-Linux-deb
+          path: CampusHub.deb
+          if-no-files-found: ignore
+          retention-days: 3
+
+      - name: Upload AppImage (Linux)
+        if: runner.os == 'Linux'
+        uses: actions/upload-artifact@v6
+        with:
+          name: CampusHub-Linux-AppImage
+          path: CampusHub.AppImage
+          if-no-files-found: ignore
+          retention-days: 3
+
+      - name: Upload MSI (Windows)
+        if: runner.os == 'Windows'
+        uses: actions/upload-artifact@v6
+        with:
+          name: CampusHub-Windows
+          path: CampusHub.msi
+          retention-days: 3
