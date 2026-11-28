@@ -1,107 +1,276 @@
-name: Build Pake App (校园投稿树洞平台)
+name: Build CampusHub App
+
+env:
+  NODE_VERSION: "22"
+  PNPM_VERSION: "10.26.2"
 
 on:
   workflow_dispatch:
     inputs:
-      platform:
-        description: "打包平台"
+      name:
+        description: "App Name"
         required: true
-        default: "windows-latest"
-        type: choice
-        options:
-          - windows-latest
-          - macos-latest
-          - ubuntu-24.04
+        default: "CampusHub"
+      title:
+        description: "App Title"
+        required: true
+        default: "校园投稿树洞平台"
+      url:
+        description: "App URL"
+        required: true
+        default: "https://你的校园网站地址/"
+      icon:
+        description: "App Icon"
+        required: false
+      new_window:
+        description: "Allow sites to open new windows"
+        required: false
+        default: false
+      incognito:
+        description: "Enable incognito mode"
+        required: false
+        default: false
+      width:
+        description: "Window width"
+        required: false
+        default: 1200
+      height:
+        description: "Window height"
+        required: false
+        default: 780
 
-env:
-  APP_URL: https://campus-hub.oxia.de5.net
-  APP_NAME: CampusHub
-  APP_TITLE: 校园投稿树洞平台
+# 由 release.yml 调用时需要 contents: write 权限来创建 Release
+permissions:
+  contents: write
 
 jobs:
   build:
-    name: ${{ inputs.platform }}
-    runs-on: ${{ inputs.platform }}
-    timeout-minutes: 30
+    name: ${{ inputs.title }} (${{ matrix.build }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        build: [linux, macos, windows]
+        include:
+          - build: linux
+            os: ubuntu-24.04
+            rust: stable
+          - build: windows
+            os: windows-latest
+            rust: stable-x86_64-msvc
+          - build: macos
+            os: macos-latest
+            rust: stable
 
     steps:
-      - name: Checkout
+      - name: Checkout repository
         uses: actions/checkout@v6
-
-      - name: Install Rust (stable)
-        uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: stable
+          persist-credentials: false
 
-      - name: Setup Node.js
-        uses: actions/setup-node@v6
+      - name: Setup Node.js Environment
+        uses: ./.github/actions/setup-env
         with:
-          node-version: "22"
+          mode: build
 
-      - name: Install pake-cli
-        run: npm install -g pake-cli
+      # 手动触发时直接从 fork 源码构建 CLI，绕开 npm 上 pake-cli 的 unused import bug
+      - name: Build CLI (workflow_dispatch)
+        if: github.event_name == 'workflow_dispatch'
+        run: pnpm run cli:build
 
-      # Rust 编译缓存，二次构建可节省 3~5 分钟
-      - name: Rust cache
-        uses: actions/cache@v4.2.0
-        with:
-          path: |
-            ~/.cargo/bin/
-            ~/.cargo/registry/index/
-            ~/.cargo/registry/cache/
-            ~/.cargo/git/db/
-          key: ${{ runner.os }}-cargo-pake-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: ${{ runner.os }}-cargo-pake-
+      - name: Setup mold linker
+        if: matrix.build == 'linux'
+        uses: rui314/setup-mold@339e96b4ff1f3bd865856ba4cbbe8818a7acb038 # v1
 
-      - name: Build App (Linux / macOS)
-        if: runner.os != 'Windows'
-        shell: bash
+      - name: Prepare macOS signing
+        if: matrix.os == 'macos-latest'
+        env:
+          PAKE_SIGNING_IDENTITY: ${{ secrets.PAKE_SIGNING_IDENTITY }}
+          PAKE_CERTIFICATE_P12: ${{ secrets.PAKE_CERTIFICATE_P12 }}
+          PAKE_CERTIFICATE_PASSWORD: ${{ secrets.PAKE_CERTIFICATE_PASSWORD }}
         run: |
-          pake "$APP_URL" "$APP_NAME" \
-            --name "$APP_TITLE" \
-            --title "$APP_TITLE" \
-            --ignore-certificate-errors
+          set -euo pipefail
+          SIGNING_IDENTITY="${PAKE_SIGNING_IDENTITY:-}"
+          if [ -n "${PAKE_CERTIFICATE_P12:-}" ] && [ -n "${PAKE_CERTIFICATE_PASSWORD:-}" ]; then
+            echo "Importing macOS signing certificate..."
+            KEYCHAIN_PATH="$RUNNER_TEMP/app-signing.keychain-db"
+            KEYCHAIN_PASSWORD="$(openssl rand -base64 16)"
+            security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+            security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+            security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+            echo "$PAKE_CERTIFICATE_P12" | base64 --decode > "$RUNNER_TEMP/certificate.p12"
+            security import "$RUNNER_TEMP/certificate.p12" -P "$PAKE_CERTIFICATE_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+            security set-key-partition-list -S apple-tool:,apple: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+            security list-keychain -d user -s "$KEYCHAIN_PATH"
+            if [ -z "$SIGNING_IDENTITY" ]; then
+              SIGNING_IDENTITY="$(security find-identity -v -p codesigning "$KEYCHAIN_PATH" | sed -n 's/.*"\(Developer ID Application:.*\)".*/\1/p' | head -n 1)"
+            fi
+          else
+            echo "No certificate secret configured, fallback to ad-hoc signing."
+          fi
+          if [ -z "$SIGNING_IDENTITY" ]; then
+            SIGNING_IDENTITY="-"
+          fi
+          SIGNING_IDENTITY="$SIGNING_IDENTITY" node <<'NODE'
+          const fs = require('fs');
+          const file = 'src-tauri/tauri.macos.conf.json';
+          const config = JSON.parse(fs.readFileSync(file, 'utf8'));
+          config.bundle ??= {};
+          config.bundle.macOS ??= {};
+          config.bundle.macOS.signingIdentity = process.env.SIGNING_IDENTITY || '-';
+          fs.writeFileSync(file, `${JSON.stringify(config, null, 2)}\n`);
+          NODE
+          echo "Using signing identity: $SIGNING_IDENTITY"
 
-      - name: Build App (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
+      - name: Build for Linux
+        if: matrix.build == 'linux'
+        timeout-minutes: 20
+        env:
+          INPUT_URL: ${{ inputs.url }}
+          INPUT_NAME: ${{ inputs.name }}
+          INPUT_TITLE: ${{ inputs.title }}
+          INPUT_ICON: ${{ inputs.icon }}
+          INPUT_NEW_WINDOW: ${{ inputs.new_window }}
+          INPUT_INCOGNITO: ${{ inputs.incognito }}
+          INPUT_WIDTH: ${{ inputs.width }}
+          INPUT_HEIGHT: ${{ inputs.height }}
         run: |
-          pake "$env:APP_URL" "$env:APP_NAME" `
-            --name "$env:APP_TITLE" `
-            --title "$env:APP_TITLE" `
-            --ignore-certificate-errors
+          ARGS=("${INPUT_URL}" "--name" "${INPUT_NAME}" "--ignore-certificate-errors")
+          if [ -n "${INPUT_ICON}" ]; then
+            ARGS+=("--icon" "${INPUT_ICON}")
+          elif [ -f "src-tauri/png/${INPUT_NAME}_512.png" ]; then
+            ARGS+=("--icon" "src-tauri/png/${INPUT_NAME}_512.png")
+          fi
+          if [ "${INPUT_NEW_WINDOW}" = "true" ]; then
+            ARGS+=("--new-window")
+          fi
+          if [ "${INPUT_INCOGNITO}" = "true" ]; then
+            ARGS+=("--incognito")
+          fi
+          ARGS+=("--width" "${INPUT_WIDTH}")
+          ARGS+=("--height" "${INPUT_HEIGHT}")
+          node dist/cli.js "${ARGS[@]}" --targets deb,appimage
+          mkdir -p output/linux
+          if [ -f "${INPUT_NAME}.deb" ]; then
+            mv "${INPUT_NAME}.deb" "output/linux/${INPUT_TITLE}_$(arch).deb"
+          elif [ -n "$(ls src-tauri/target/release/bundle/deb/*.deb 2>/dev/null)" ]; then
+            mv src-tauri/target/release/bundle/deb/*.deb "output/linux/${INPUT_TITLE}_$(arch).deb"
+          else
+            echo "Error: No DEB file found"
+            find . -name "*.deb" -type f
+            exit 1
+          fi
+          if [ -f "${INPUT_NAME}.AppImage" ]; then
+            mv "${INPUT_NAME}.AppImage" "output/linux/${INPUT_TITLE}_$(arch).AppImage"
+          elif [ -n "$(ls src-tauri/target/release/bundle/appimage/*.AppImage 2>/dev/null)" ]; then
+            mv src-tauri/target/release/bundle/appimage/*.AppImage "output/linux/${INPUT_TITLE}_$(arch).AppImage"
+          else
+            echo "Error: No AppImage file found"
+            find . -name "*.AppImage" -type f
+            exit 1
+          fi
 
-      # ---- 上传构建产物 ----
-      - name: Upload DMG (macOS)
-        if: runner.os == 'macOS'
+      - name: Build for macOS
+        if: matrix.os == 'macos-latest'
+        timeout-minutes: 25
+        env:
+          TAURI_BUNDLER_DMG_IGNORE_CI: "true"
+          INPUT_URL: ${{ inputs.url }}
+          INPUT_NAME: ${{ inputs.name }}
+          INPUT_TITLE: ${{ inputs.title }}
+          INPUT_ICON: ${{ inputs.icon }}
+          INPUT_NEW_WINDOW: ${{ inputs.new_window }}
+          INPUT_INCOGNITO: ${{ inputs.incognito }}
+          INPUT_WIDTH: ${{ inputs.width }}
+          INPUT_HEIGHT: ${{ inputs.height }}
+        run: |
+          ARGS=("${INPUT_URL}" "--name" "${INPUT_TITLE}" "--hide-title-bar" "--ignore-certificate-errors")
+          if [ -n "${INPUT_ICON}" ]; then
+            ARGS+=("--icon" "${INPUT_ICON}")
+          elif [ -f "src-tauri/icons/${INPUT_NAME}.icns" ]; then
+            ARGS+=("--icon" "src-tauri/icons/${INPUT_NAME}.icns")
+          fi
+          if [ "${INPUT_NEW_WINDOW}" = "true" ]; then
+            ARGS+=("--new-window")
+          fi
+          if [ "${INPUT_INCOGNITO}" = "true" ]; then
+            ARGS+=("--incognito")
+          fi
+          ARGS+=("--width" "${INPUT_WIDTH}")
+          ARGS+=("--height" "${INPUT_HEIGHT}")
+          node dist/cli.js "${ARGS[@]}" --targets universal --multi-arch
+          mkdir -p output/macos
+          if [ -f "${INPUT_TITLE}.dmg" ]; then
+            mv "${INPUT_TITLE}.dmg" output/macos/"${INPUT_TITLE}".dmg
+          elif [ -f "${INPUT_NAME}.dmg" ]; then
+            mv "${INPUT_NAME}.dmg" output/macos/"${INPUT_TITLE}".dmg
+          elif [ -n "$(ls src-tauri/target/universal-apple-darwin/release/bundle/dmg/*.dmg 2>/dev/null)" ]; then
+            mv src-tauri/target/universal-apple-darwin/release/bundle/dmg/*.dmg output/macos/"${INPUT_TITLE}".dmg
+          else
+            echo "Error: No DMG file found"
+            echo "Searched locations:"
+            echo "  - ${INPUT_NAME}.dmg (project root)"
+            echo "  - src-tauri/target/universal-apple-darwin/release/bundle/dmg/"
+            find . -name "*.dmg" -type f
+            exit 1
+          fi
+
+      - name: Build for Windows
+        if: matrix.os == 'windows-latest'
+        timeout-minutes: 20
+        env:
+          INPUT_URL: ${{ inputs.url }}
+          INPUT_NAME: ${{ inputs.name }}
+          INPUT_TITLE: ${{ inputs.title }}
+          INPUT_ICON: ${{ inputs.icon }}
+          INPUT_NEW_WINDOW: ${{ inputs.new_window }}
+          INPUT_INCOGNITO: ${{ inputs.incognito }}
+          INPUT_WIDTH: ${{ inputs.width }}
+          INPUT_HEIGHT: ${{ inputs.height }}
+        run: |
+          $args = $env:INPUT_URL, "--name", $env:INPUT_TITLE, "--ignore-certificate-errors"
+          if (-not [string]::IsNullOrEmpty($env:INPUT_ICON)) {
+            $args += "--icon", $env:INPUT_ICON
+          } elseif (Test-Path "src-tauri\png\$($env:INPUT_NAME)_256.ico") {
+            $args += "--icon", "src-tauri\png\$($env:INPUT_NAME)_256.ico"
+          }
+          if ($env:INPUT_NEW_WINDOW -eq "true") { $args += "--new-window" }
+          if ($env:INPUT_INCOGNITO -eq "true") { $args += "--incognito" }
+          $args += "--width", $env:INPUT_WIDTH
+          $args += "--height", $env:INPUT_HEIGHT
+          $args += "--targets", "x64"
+          node dist/cli.js $args
+          New-Item -Path "output\windows" -ItemType Directory -Force
+          $projectRootMsi = "$($env:INPUT_TITLE).msi"
+          $legacyProjectRootMsi = "$($env:INPUT_NAME).msi"
+          if (Test-Path $projectRootMsi) {
+            Move-Item -Path $projectRootMsi -Destination "output\windows\$($env:INPUT_TITLE)_x64.msi"
+          } elseif (Test-Path $legacyProjectRootMsi) {
+            Move-Item -Path $legacyProjectRootMsi -Destination "output\windows\$($env:INPUT_TITLE)_x64.msi"
+          } else {
+            $msiFiles = Get-ChildItem -Path "src-tauri\target\x86_64-pc-windows-msvc\release\bundle\msi\*.msi" -ErrorAction SilentlyContinue
+            if (-not $msiFiles) {
+              $msiFiles = Get-ChildItem -Path "src-tauri\target\release\bundle\msi\*.msi" -ErrorAction SilentlyContinue
+            }
+            if ($msiFiles) {
+              Move-Item -Path $msiFiles[0].FullName -Destination "output\windows\$($env:INPUT_TITLE)_x64.msi"
+            } else {
+              Write-Error "No MSI files found in expected locations"
+              Write-Host "Searched paths:"
+              Write-Host "  - $projectRootMsi (project root)"
+              Write-Host "  - $legacyProjectRootMsi (project root)"
+              Write-Host "  - src-tauri\target\x86_64-pc-windows-msvc\release\bundle\msi\"
+              Write-Host "  - src-tauri\target\release\bundle\msi\"
+              Write-Host "`nAll MSI files in target directory:"
+              Get-ChildItem -Path "src-tauri\target\" -Recurse -Name "*.msi" | Write-Host
+              exit 1
+            }
+          }
+          git checkout -- src-tauri/Cargo.lock
+
+      - name: Upload artifacts
         uses: actions/upload-artifact@v6
         with:
-          name: CampusHub-macOS
-          path: CampusHub.dmg
-          retention-days: 3
-
-      - name: Upload DEB (Linux)
-        if: runner.os == 'Linux'
-        uses: actions/upload-artifact@v6
-        with:
-          name: CampusHub-Linux-deb
-          path: CampusHub.deb
-          if-no-files-found: ignore
-          retention-days: 3
-
-      - name: Upload AppImage (Linux)
-        if: runner.os == 'Linux'
-        uses: actions/upload-artifact@v6
-        with:
-          name: CampusHub-Linux-AppImage
-          path: CampusHub.AppImage
-          if-no-files-found: ignore
-          retention-days: 3
-
-      - name: Upload MSI (Windows)
-        if: runner.os == 'Windows'
-        uses: actions/upload-artifact@v6
-        with:
-          name: CampusHub-Windows
-          path: CampusHub.msi
+          name: ${{ inputs.title }}-${{ matrix.build }}
+          path: output/*/*.*
           retention-days: 3
